@@ -13,6 +13,7 @@ use kernel::{
     new_mutex,
     prelude::*,
     sync::Mutex,
+    time::{delay::fsleep, Delta},
     uaccess::UserSlice,
 };
 
@@ -25,6 +26,12 @@ const READ_MAPPED: u32 = _IOW::<u32>(b'E' as u32, 4);
 const SUBMIT_READ: u32 = _IOW::<[u32; 2]>(b'E' as u32, 5);
 const SUBMIT_PUSH: u32 = _IOW::<[u32; 2]>(b'E' as u32, 7);
 const WAIT_READ: u32 = _IOW::<u32>(b'E' as u32, 6);
+const SET_CHIP_ENABLE: u32 = _IOW::<u32>(b'E' as u32, 8);
+const ELINK_STATUS: usize = 8;
+const CHIP_OUT_OF_RESET: u32 = 2;
+const LINK_READY: u32 = 3;
+const OH_RESET_ADDRESS: usize = 0x810f0200;
+const OH_RESET_TX_RX: u32 = 3;
 const DMA_FROM_DEVICE: bindings::dma_data_direction =
     bindings::dma_data_direction_DMA_FROM_DEVICE;
 static OPEN: AtomicBool = AtomicBool::new(false);
@@ -58,6 +65,7 @@ struct Buffer {
     cpu: *mut c_void,
     bus: bindings::dma_addr_t,
     registers: IoRaw<32>,
+    reset: IoRaw<4>,
     cached: [Option<CachedRead>; 2],
     pending: Option<PendingRead>,
     stalled: bool,
@@ -149,12 +157,44 @@ impl Buffer {
         UserSlice::new(destination, bytes).writer().write_slice(data)
     }
 
-    fn check_idle(&self) -> Result {
-        let io = self.io();
-        if self.stalled || self.pending.is_some() || io.read32(8) & 3 != 3 || io.read32(24) & 1 != 0 {
+    fn check_dma_idle(&self) -> Result {
+        if self.stalled || self.pending.is_some() || self.io().read32(24) & 1 != 0 {
             return Err(EBUSY);
         }
         Ok(())
+    }
+
+    fn check_idle(&self) -> Result {
+        self.check_dma_idle()?;
+        if self.io().read32(ELINK_STATUS) & LINK_READY != LINK_READY {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    fn set_chip_enable(&self, enable: u32) -> Result {
+        let (reset_bits, status_mask, expected) = match enable {
+            0 => (OH_RESET_TX_RX, CHIP_OUT_OF_RESET, 0),
+            1 => (0, LINK_READY, LINK_READY),
+            _ => return Err(EINVAL),
+        };
+        self.check_dma_idle()?;
+        // SAFETY: Buffer owns the GP1 mapping for this session.
+        let reset = unsafe { Io::from_raw(&self.reset) };
+        reset.write32(reset_bits, 0);
+
+        // SAFETY: ktime_get is callable in process context.
+        let deadline = unsafe { bindings::ktime_get() } + 100_000_000;
+        loop {
+            if self.io().read32(ELINK_STATUS) & status_mask == expected {
+                return Ok(());
+            }
+            // SAFETY: ktime_get is callable in process context.
+            if unsafe { bindings::ktime_get() } >= deadline {
+                return Err(ETIMEDOUT);
+            }
+            fsleep(Delta::from_micros(100));
+        }
     }
 
     fn transfer(&mut self, bus: bindings::dma_addr_t, bytes: u32, command: u32) -> Result {
@@ -205,6 +245,7 @@ impl Drop for Buffer {
                 bindings::dma_free_pages(self.dev, SIZE, cached.page, cached.bus, DMA_FROM_DEVICE);
             }
             bindings::dma_free_attrs(self.dev, SIZE, self.cpu, self.bus, 0);
+            bindings::iounmap(self.reset.addr() as *mut c_void);
             bindings::iounmap(self.registers.addr() as *mut c_void);
         }
         OPEN.store(false, Ordering::Release);
@@ -275,6 +316,11 @@ impl MiscDevice for Session {
 
     fn ioctl(me: Pin<&Self>, _: &File, cmd: u32, arg: usize) -> Result<isize> {
         let arg = UserPtr::from_addr(arg);
+        if cmd == SET_CHIP_ENABLE {
+            let enable = UserSlice::new(arg, 4).reader().read::<u32>()?;
+            me.buffer.lock().set_chip_enable(enable)?;
+            return Ok(0);
+        }
         if cmd == READ_CACHED {
             let mut request = UserSlice::new(arg, 8).reader();
             let bytes = request.read::<u32>()?;
@@ -352,14 +398,21 @@ fn allocate(misc: &MiscDeviceRegistration<Session>) -> Result<Buffer> {
             bindings::dma_free_attrs(dev, SIZE, cpu, bus, 0);
             return Err(ENOMEM);
         }
+        let reset = bindings::ioremap(OH_RESET_ADDRESS as _, 4);
+        if reset.is_null() {
+            bindings::iounmap(mmio);
+            bindings::dma_free_attrs(dev, SIZE, cpu, bus, 0);
+            return Err(ENOMEM);
+        }
         let buffer = Buffer {
             dev, cpu, bus,
             registers: IoRaw::new(mmio as usize, 32).expect("constant MMIO size"),
+            reset: IoRaw::new(reset as usize, 4).expect("constant MMIO size"),
             stalled: false,
             cached: [None, None],
             pending: None,
         };
-        if buffer.io().read32(0) != 0x4c545850 || buffer.io().read32(8) & 3 != 3 {
+        if buffer.io().read32(0) != 0x4c545850 {
             return Err(ENODEV);
         }
         Ok(buffer)

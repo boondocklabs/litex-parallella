@@ -38,3 +38,16 @@ requires its DMA channels to be idle.
 | `sudo tools/parallella_bench_elink_hp` | HP0 DMA | DDR-to-SRAM and SRAM-to-DDR throughput |
 | `sudo tools/parallella_bench_elink_ping` | HP0 DMA | Double-buffered SRAM-to-DDR throughput |
 | `sudo tools/parallella_bench_elink_ping --push` | HP0 DMA with push support | Double-buffered throughput using Epiphany DMA0 |
+
+## Control Epiphany reset
+
+Open `/dev/parallella-elink-hp` with `CAP_SYS_RAWIO` and call
+`ioctl(fd, _IOW('E', 8, uint32_t), &enable)`. Pass 0 to assert chip reset
+and stop eLink, or 1 to release reset and wait for eLink RX to come ready.
+The chip remains in the requested state across close and reopen. Enable
+controls reset and link bring-up. Board power stays on.
+
+The ioctl returns `EBUSY` for a pending or stalled driver DMA transfer and
+`ETIMEDOUT` if the requested hardware state does not arrive within 100 ms.
+A timed-out request may still take effect. Stop Epiphany programs and other
+GP1 users before asserting reset. DMA requires the chip and link to be ready.
