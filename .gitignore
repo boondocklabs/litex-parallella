@@ -1,6 +1,3 @@
-/tools/parallella_bench_elink_dma
-/tools/parallella_bench_elink_hp
-/tools/parallella_bench_elink_ping
 __pycache__/
 *.o
 *.ko
@@ -10,3 +7,4 @@ __pycache__/
 .*.cmd
 Module.symvers
 modules.order
+/target/
