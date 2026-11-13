@@ -19,8 +19,8 @@ For the HP0 benchmarks, build against the build tree for the running
 Rust-enabled kernel with the same architecture and toolchain. On the board:
 
 ```sh
-make -C "/lib/modules/$(uname -r)/build" M="$PWD/tools/elink-hp-driver" modules
-sudo insmod tools/elink-hp-driver/parallella_elink_hp.ko
+make -C "/lib/modules/$(uname -r)/build" M="$PWD/elink-driver" modules
+sudo insmod elink-driver/parallella_elink_hp.ko
 ```
 
 Load the HP0 bitstream before inserting the module. Close the device and
