@@ -57,12 +57,27 @@ Keep core `0x808` and its DMA channels idle during benchmarks.
 
 Benchmarks print CSV to stdout and report SRAM restoration on stderr.
 
-`run` loads a freestanding, little-endian Epiphany ELF32 executable into a
-single idle E16 core. All loadable segments must fit in the core's 32 KiB
-SRAM. Provide a SYNC vector and ELF entry at address zero. The command
-replaces the entire local SRAM, verifies it, signals SYNC, and returns
-after launch. Programs that depend on external DDR, host syscalls, or
-SDK workgroup setup require a different loader.
+### Run a multicore ELF
+
+```sh
+sudo ./parallella run program.elf --core 0x808 --rows 2 --cols 2
+```
+
+The default is one core at `0x808`. Select a rectangular group within the
+4×4 E16 mesh. The loader replicates the local image into each selected core's
+32 KiB SRAM and fills the SDK configuration sections when the ELF names them.
+It loads and verifies all cores before signaling SYNC on each. Use a SYNC
+vector and ELF entry at address zero. The command returns after launch.
+Host syscalls and SDK host-side services are outside this loader's scope.
+
+Shared ELF segments at `0x8e000000–0x8fffffff` are loaded once into Zynq DDR
+at `0x3e000000–0x3fffffff`. The loader zero-fills BSS in SRAM and DDR.
+External memory requires gateware built with `--with-elink-hp-dma
+--with-elink-ddr` and the Parallella Linux device tree that excludes the top
+32 MiB of DDR from System RAM. The loader checks the running device tree
+and requires the entire mesh to be idle before loading shared DDR. Run
+`parallella control reset` to stop the program and return the eLink route
+to push DMA mode.
 
 ## Control Epiphany reset
 

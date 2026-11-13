@@ -270,6 +270,12 @@ fn pipeline(
 }
 
 pub fn run(board: &Board, mode: Mode, rounds: u32) -> Result {
+    if mode == Mode::Push
+        && board.csr.read(crate::program::DDR_SIGNATURE) == crate::program::DDR_MAGIC
+        && board.csr.read(crate::program::DDR_ENABLE) != 0
+    {
+        return Err("reset the chip before benchmarking push DMA; external DDR is enabled".into());
+    }
     let fd = if mode == Mode::Staging {
         None
     } else {

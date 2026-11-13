@@ -29,12 +29,18 @@ enum Command {
         #[arg(long, default_value = "9", value_parser = clap::value_parser!(u32).range(1..))]
         rounds: u32,
     },
-    /// Load a freestanding Epiphany ELF into local SRAM and signal SYNC.
+    /// Load an Epiphany ELF on a rectangular E16 workgroup and signal SYNC.
     Run {
         image: PathBuf,
         /// Physical core ID, in hexadecimal.
         #[arg(long, default_value = "0x808", value_parser = core_id)]
         core: u32,
+        /// Workgroup height, starting at --core.
+        #[arg(long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..=4))]
+        rows: u32,
+        /// Workgroup width, starting at --core.
+        #[arg(long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..=4))]
+        cols: u32,
     },
 }
 
@@ -76,17 +82,27 @@ fn execute(command: Command) -> Result {
             let driver = board::driver()?;
             match action {
                 Control::Enable => board::request(&driver, 8, &1u32)?,
-                Control::Disable => board::request(&driver, 8, &0u32)?,
-                Control::Reset => {
+                Control::Disable | Control::Reset => {
                     board::request(&driver, 8, &0u32)?;
-                    board::request(&driver, 8, &1u32)?;
+                    if board.csr.read(program::DDR_SIGNATURE) == program::DDR_MAGIC {
+                        board.csr.write(program::DDR_ENABLE, 0);
+                        board::barrier();
+                    }
+                    if matches!(action, Control::Reset) {
+                        board::request(&driver, 8, &1u32)?;
+                    }
                 }
                 _ => unreachable!(),
             }
             println!("link={:#x}", board.csr.read(2));
         }
         Command::Bench { mode, rounds } => bench::run(&board, mode, rounds)?,
-        Command::Run { image, core } => program::run(&board, &image, core)?,
+        Command::Run {
+            image,
+            core,
+            rows,
+            cols,
+        } => program::run(&board, &image, core, rows, cols)?,
     }
     Ok(())
 }
