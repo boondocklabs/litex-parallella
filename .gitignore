@@ -1,0 +1,12 @@
+/tools/parallella_bench_elink_dma
+/tools/parallella_bench_elink_hp
+/tools/parallella_bench_elink_ping
+__pycache__/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.rs
+.*.cmd
+Module.symvers
+modules.order

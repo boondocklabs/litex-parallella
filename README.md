@@ -1,0 +1,40 @@
+# LiteX Parallella host tools
+
+Linux tools and the Rust kernel module for the Adapteva Parallella LiteX target.
+Build and load matching gateware from the `parallella` branch of the
+`boondocklabs/litex-boards` fork. See `docs/adapteva_parallella.md` in that
+checkout for the Vivado build, bitstream loading, and DMA ABI.
+
+## Build the tools
+
+On Parallella Linux, or with an armhf cross compiler, run from this repository:
+
+```sh
+for src in tools/parallella_bench_elink_*.c; do
+    "${CC:-cc}" -O2 -Wall -Wextra -o "${src%.c}" "$src" || exit
+done
+```
+
+For the HP0 benchmarks, build against the build tree for the running
+Rust-enabled kernel with the same architecture and toolchain. On the board:
+
+```sh
+make -C "/lib/modules/$(uname -r)/build" M="$PWD/tools/elink-hp-driver" modules
+sudo insmod tools/elink-hp-driver/parallella_elink_hp.ko
+```
+
+Load the HP0 bitstream before inserting the module. Close the device and
+remove the module before reprogramming the FPGA.
+
+## Run on the board
+
+Keep Epiphany core `0x808` idle during the tests. The push benchmark also
+requires its DMA channels to be idle.
+
+| Command | Required gateware | Test |
+| --- | --- | --- |
+| `sudo python3 tools/parallella_test_elink.py` | eLink | SRAM read/write smoke test |
+| `sudo tools/parallella_bench_elink_dma` | Staging RAM DMA | Read/write throughput |
+| `sudo tools/parallella_bench_elink_hp` | HP0 DMA | DDR-to-SRAM and SRAM-to-DDR throughput |
+| `sudo tools/parallella_bench_elink_ping` | HP0 DMA | Double-buffered SRAM-to-DDR throughput |
+| `sudo tools/parallella_bench_elink_ping --push` | HP0 DMA with push support | Double-buffered throughput using Epiphany DMA0 |

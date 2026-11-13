@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: GPL-2.0
+//! Coherent DDR buffer and synchronous transfers for the Parallella eLink HP DMA.
+
+use core::{ffi::c_void, hint::spin_loop, pin::Pin, ptr, sync::atomic::{AtomicBool, Ordering}};
+use kernel::{
+    bindings, c_str,
+    error::to_result,
+    fs::File,
+    io::{Io, IoRaw},
+    ioctl::_IOW,
+    miscdevice::{MiscDevice, MiscDeviceOptions, MiscDeviceRegistration},
+    mm::virt::VmaNew,
+    new_mutex,
+    prelude::*,
+    sync::Mutex,
+    uaccess::UserSlice,
+};
+
+const SIZE: usize = 16384;
+const TO_EPIPHANY: u32 = _IOW::<u32>(b'E' as u32, 1);
+const FROM_EPIPHANY: u32 = _IOW::<u32>(b'E' as u32, 2);
+// Two u32s keep the request layout fixed on ARM.
+const READ_CACHED: u32 = _IOW::<[u32; 2]>(b'E' as u32, 3);
+const READ_MAPPED: u32 = _IOW::<u32>(b'E' as u32, 4);
+const SUBMIT_READ: u32 = _IOW::<[u32; 2]>(b'E' as u32, 5);
+const SUBMIT_PUSH: u32 = _IOW::<[u32; 2]>(b'E' as u32, 7);
+const WAIT_READ: u32 = _IOW::<u32>(b'E' as u32, 6);
+const DMA_FROM_DEVICE: bindings::dma_data_direction =
+    bindings::dma_data_direction_DMA_FROM_DEVICE;
+static OPEN: AtomicBool = AtomicBool::new(false);
+
+module! {
+    type: Driver,
+    name: "parallella_elink_hp",
+    authors: ["LiteX Parallella contributors"],
+    description: "Parallella eLink HP0 coherent DMA",
+    license: "GPL",
+}
+
+#[pin_data]
+struct Driver {
+    #[pin]
+    _registration: MiscDeviceRegistration<Session>,
+}
+
+impl kernel::InPlaceModule for Driver {
+    fn init(_: &'static ThisModule) -> impl PinInit<Self, Error> {
+        try_pin_init!(Self {
+            _registration <- MiscDeviceRegistration::register(MiscDeviceOptions {
+                name: c_str!("parallella-elink-hp"),
+            }),
+        })
+    }
+}
+
+struct Buffer {
+    dev: *mut bindings::device,
+    cpu: *mut c_void,
+    bus: bindings::dma_addr_t,
+    registers: IoRaw<32>,
+    cached: [Option<CachedRead>; 2],
+    pending: Option<PendingRead>,
+    stalled: bool,
+}
+
+// SAFETY: The DMA allocation and register mapping remain valid for the session.
+// All operations on the driver state are serialized by its mutex.
+unsafe impl Send for Buffer {}
+
+impl Buffer {
+    fn io(&self) -> &Io<32> {
+        // SAFETY: The owning Buffer holds the ioremap mapping until drop.
+        unsafe { Io::from_raw(&self.registers) }
+    }
+}
+
+struct CachedRead {
+    page: *mut bindings::page,
+    cpu: *const u8,
+    bus: bindings::dma_addr_t,
+}
+
+struct PendingRead {
+    slot: usize,
+    bytes: usize,
+}
+
+impl Buffer {
+    fn cached_buffer(&mut self, slot: usize) -> Result<&CachedRead> {
+        if self.cached[slot].is_none() {
+            let mut bus = 0;
+            // SAFETY: dev has a configured DMA mask and is held by the open file.
+            let page = unsafe {
+                bindings::dma_alloc_pages(self.dev, SIZE, &mut bus, DMA_FROM_DEVICE,
+                                          bindings::GFP_KERNEL)
+            };
+            if page.is_null() {
+                return Err(ENOMEM);
+            }
+            // SAFETY: page was returned by dma_alloc_pages and remains allocated.
+            let cpu = unsafe { bindings::page_address(page) }.cast::<u8>();
+            if cpu.is_null() {
+                // SAFETY: These are the matching allocation parameters.
+                unsafe { bindings::dma_free_pages(self.dev, SIZE, page, bus, DMA_FROM_DEVICE) };
+                return Err(ENOMEM);
+            }
+            self.cached[slot] = Some(CachedRead { page, cpu, bus });
+        }
+        self.cached[slot].as_ref().ok_or(ENOMEM)
+    }
+
+    fn submit_read(&mut self, slot: usize, bytes: usize, command: u32) -> Result {
+        self.check_idle()?;
+        let bus = self.cached_buffer(slot)?.bus;
+        // SAFETY: The session serializes hardware access. Userspace must
+        // relinquish this read-only slot until completion.
+        unsafe { bindings::__dma_sync_single_for_device(self.dev, bus, bytes, DMA_FROM_DEVICE) };
+        self.start_transfer(bus, bytes as u32, command);
+        self.pending = Some(PendingRead { slot, bytes });
+        Ok(())
+    }
+
+    fn finish_read(&mut self, slot: usize) -> Result {
+        let pending = self.pending.as_ref().ok_or(EINVAL)?;
+        if pending.slot != slot {
+            return Err(EINVAL);
+        }
+        let bytes = pending.bytes;
+        let bus = self.cached[slot].as_ref().ok_or(EIO)?.bus;
+        let result = self.wait_transfer();
+        if !self.stalled {
+            // SAFETY: HP0 is finished. Invalidate the slot before releasing it to the CPU.
+            unsafe { bindings::__dma_sync_single_for_cpu(self.dev, bus, bytes, DMA_FROM_DEVICE) };
+        }
+        self.pending = None;
+        result
+    }
+
+    fn dma_read_cached(&mut self, bytes: usize) -> Result<*const u8> {
+        self.submit_read(0, bytes, 1)?;
+        self.finish_read(0)?;
+        Ok(self.cached_buffer(0)?.cpu)
+    }
+
+    fn read_cached(&mut self, bytes: usize, destination: UserPtr) -> Result {
+        let cpu = self.dma_read_cached(bytes)?;
+        // SAFETY: The synchronized region is initialized and kept alive by the session.
+        let data = unsafe { core::slice::from_raw_parts(cpu, bytes) };
+        UserSlice::new(destination, bytes).writer().write_slice(data)
+    }
+
+    fn check_idle(&self) -> Result {
+        let io = self.io();
+        if self.stalled || self.pending.is_some() || io.read32(8) & 3 != 3 || io.read32(24) & 1 != 0 {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    fn transfer(&mut self, bus: bindings::dma_addr_t, bytes: u32, command: u32) -> Result {
+        self.check_idle()?;
+        self.start_transfer(bus, bytes, command);
+        self.wait_transfer()
+    }
+
+    fn start_transfer(&self, bus: bindings::dma_addr_t, bytes: u32, command: u32) {
+        let io = self.io();
+        io.write32(bus as u32, 28);
+        io.write32(bytes / 4, 20);
+        io.write32(command, 16);
+    }
+
+    fn wait_transfer(&mut self) -> Result {
+        let io = self.io();
+        // SAFETY: ktime_get is callable in process context.
+        let deadline = unsafe { bindings::ktime_get() } + 50_000_000;
+        loop {
+            let status = io.read32(24);
+            if status & 4 != 0 {
+                return if status & 2 == 0 { Ok(()) } else { Err(EIO) };
+            }
+            if unsafe { bindings::ktime_get() } >= deadline {
+                self.stalled = true;
+                return Err(ETIMEDOUT);
+            }
+            spin_loop();
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if let Some(slot) = self.pending.as_ref().map(|read| read.slot) {
+            let _ = self.finish_read(slot);
+        }
+        if self.stalled {
+            // Keep the allocation pinned if hardware may still reference it.
+            // Keep OPEN set to prevent a new session touching a wedged engine.
+            pr_err!("eLink HP DMA stalled; retaining its DMA buffer\n");
+            return;
+        }
+        // SAFETY: The transfer has completed and the last file/VMA reference is gone.
+        unsafe {
+            for cached in self.cached.iter_mut().filter_map(Option::take) {
+                bindings::dma_free_pages(self.dev, SIZE, cached.page, cached.bus, DMA_FROM_DEVICE);
+            }
+            bindings::dma_free_attrs(self.dev, SIZE, self.cpu, self.bus, 0);
+            bindings::iounmap(self.registers.addr() as *mut c_void);
+        }
+        OPEN.store(false, Ordering::Release);
+    }
+}
+
+#[pin_data]
+struct Session {
+    #[pin]
+    buffer: Mutex<Buffer>,
+}
+
+#[vtable]
+impl MiscDevice for Session {
+    type Ptr = Pin<KBox<Self>>;
+
+    fn open(_: &File, misc: &MiscDeviceRegistration<Self>) -> Result<Self::Ptr> {
+        // SAFETY: This checks the caller's capability without accessing user memory.
+        if !unsafe { bindings::capable(bindings::CAP_SYS_RAWIO as i32) } {
+            return Err(EPERM);
+        }
+        if OPEN.swap(true, Ordering::AcqRel) {
+            return Err(EBUSY);
+        }
+        let buffer = match allocate(misc) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                OPEN.store(false, Ordering::Release);
+                return Err(error);
+            }
+        };
+        KBox::try_pin_init(try_pin_init!(Self { buffer <- new_mutex!(buffer) }), GFP_KERNEL)
+    }
+
+    fn mmap(me: Pin<&Self>, _: &File, vma: &VmaNew) -> Result {
+        let mut buffer = me.buffer.lock();
+        // SAFETY: vma is in initial setup. Its file reference keeps the allocation alive.
+        unsafe {
+            let raw = vma.as_ptr();
+            let offset = (*raw).vm_pgoff;
+            if vma.end() - vma.start() != SIZE {
+                return Err(EINVAL);
+            }
+            vma.set_dontexpand();
+            vma.set_dontcopy();
+            match offset {
+                0 => to_result(bindings::dma_mmap_attrs(buffer.dev, raw, buffer.cpu,
+                                                        buffer.bus, SIZE, 0)),
+                offset if offset == SIZE / kernel::page::PAGE_SIZE
+                    || offset == 2 * SIZE / kernel::page::PAGE_SIZE => {
+                    let slot = offset / (SIZE / kernel::page::PAGE_SIZE) - 1;
+                    if vma.flags() & bindings::VM_SHARED as usize == 0 {
+                        return Err(EINVAL);
+                    }
+                    vma.try_clear_maywrite()?;
+                    vma.set_io();
+                    vma.set_dontdump();
+                    let dev = buffer.dev;
+                    let page = buffer.cached_buffer(slot)?.page;
+                    // The file offset selects the buffer; map from page zero within it.
+                    (*raw).vm_pgoff = 0;
+                    to_result(bindings::dma_mmap_pages(dev, raw, SIZE, page))
+                }
+                _ => Err(EINVAL),
+            }
+        }
+    }
+
+    fn ioctl(me: Pin<&Self>, _: &File, cmd: u32, arg: usize) -> Result<isize> {
+        let arg = UserPtr::from_addr(arg);
+        if cmd == READ_CACHED {
+            let mut request = UserSlice::new(arg, 8).reader();
+            let bytes = request.read::<u32>()?;
+            let destination = UserPtr::from_addr(request.read::<u32>()? as usize);
+            validate_size(bytes)?;
+            me.buffer.lock().read_cached(bytes as usize, destination)?;
+            return Ok(0);
+        }
+        if cmd == SUBMIT_READ || cmd == SUBMIT_PUSH || cmd == WAIT_READ {
+            let mut request = UserSlice::new(arg, if cmd == WAIT_READ { 4 } else { 8 }).reader();
+            let slot = request.read::<u32>()? as usize;
+            if slot >= 2 {
+                return Err(EINVAL);
+            }
+            if cmd != WAIT_READ {
+                let bytes = request.read::<u32>()?;
+                validate_size(bytes)?;
+                let command = if cmd == SUBMIT_PUSH {
+                    if bytes % 8 != 0 {
+                        return Err(EINVAL);
+                    }
+                    5
+                } else {
+                    1
+                };
+                me.buffer.lock().submit_read(slot, bytes as usize, command)?;
+            } else {
+                me.buffer.lock().finish_read(slot)?;
+            }
+            return Ok(0);
+        }
+        if cmd == READ_MAPPED {
+            let bytes = UserSlice::new(arg, 4).reader().read::<u32>()?;
+            validate_size(bytes)?;
+            me.buffer.lock().dma_read_cached(bytes as usize)?;
+            return Ok(0);
+        }
+        let command = match cmd {
+            TO_EPIPHANY => 3,
+            FROM_EPIPHANY => 1,
+            _ => return Err(ENOTTY),
+        };
+        let bytes = UserSlice::new(arg, 4).reader().read::<u32>()?;
+        validate_size(bytes)?;
+        let mut buffer = me.buffer.lock();
+        let bus = buffer.bus;
+        buffer.transfer(bus, bytes, command)?;
+        Ok(0)
+    }
+}
+
+fn validate_size(bytes: u32) -> Result {
+    if bytes == 0 || bytes as usize > SIZE || bytes % 4 != 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+fn allocate(misc: &MiscDeviceRegistration<Session>) -> Result<Buffer> {
+    // SAFETY: The misc registration keeps this device alive. Opens are exclusive.
+    unsafe {
+        let dev = (*misc.as_raw()).this_device;
+        if (*dev).dma_mask.is_null() {
+            (*dev).dma_mask = ptr::addr_of_mut!((*dev).coherent_dma_mask);
+        }
+        to_result(bindings::dma_set_mask(dev, u32::MAX as u64))?;
+        to_result(bindings::dma_set_coherent_mask(dev, u32::MAX as u64))?;
+        let mut bus = 0;
+        let cpu = bindings::dma_alloc_attrs(dev, SIZE, &mut bus, bindings::GFP_KERNEL, 0);
+        if cpu.is_null() {
+            return Err(ENOMEM);
+        }
+        let mmio = bindings::ioremap(0x40000000, 32);
+        if mmio.is_null() {
+            bindings::dma_free_attrs(dev, SIZE, cpu, bus, 0);
+            return Err(ENOMEM);
+        }
+        let buffer = Buffer {
+            dev, cpu, bus,
+            registers: IoRaw::new(mmio as usize, 32).expect("constant MMIO size"),
+            stalled: false,
+            cached: [None, None],
+            pending: None,
+        };
+        if buffer.io().read32(0) != 0x4c545850 || buffer.io().read32(8) & 3 != 3 {
+            return Err(ENODEV);
+        }
+        Ok(buffer)
+    }
+}
