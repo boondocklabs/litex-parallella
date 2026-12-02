@@ -29,6 +29,9 @@ const WAIT_READ: u32 = _IOW::<u32>(b'E' as u32, 6);
 const SET_CHIP_ENABLE: u32 = _IOW::<u32>(b'E' as u32, 8);
 const ADVANCE_READ: u32 = _IOW::<[u32; 3]>(b'E' as u32, 9);
 const CACHEABLE_STAGING: u32 = _IO(b'E' as u32, 10);
+const SUBMIT_WRITE: u32 = _IOW::<[u32; 2]>(b'E' as u32, 11);
+const WAIT_WRITE: u32 = _IOW::<u32>(b'E' as u32, 12);
+const ADVANCE_WRITE: u32 = _IOW::<[u32; 2]>(b'E' as u32, 13);
 const REGISTERS_SIZE: usize = 0x58;
 const DMA_COHERENT: usize = 0x54;
 const ACP_SIGNATURE: u32 = 0x41435031;
@@ -67,12 +70,12 @@ impl kernel::InPlaceModule for Driver {
 
 struct Buffer {
     dev: *mut bindings::device,
-    cpu: *mut c_void,
-    bus: bindings::dma_addr_t,
+    staging: Staging,
+    second_staging: Option<Staging>,
     registers: IoRaw<REGISTERS_SIZE>,
     reset: IoRaw<4>,
     cached: [Option<CachedRead>; 2],
-    pending: Option<PendingRead>,
+    pending: Option<Pending>,
     coherent: bool,
     stalled: bool,
 }
@@ -94,9 +97,28 @@ struct CachedRead {
     bus: bindings::dma_addr_t,
 }
 
-struct PendingRead {
-    slot: usize,
-    bytes: usize,
+struct Staging {
+    cpu: *mut c_void,
+    bus: bindings::dma_addr_t,
+}
+
+impl Staging {
+    // SAFETY: The caller owns an exclusive session with a configured DMA device.
+    unsafe fn allocate(dev: *mut bindings::device) -> Result<Self> {
+        let mut bus = 0;
+        // SAFETY: The device and allocation parameters satisfy the DMA API.
+        let cpu = unsafe { bindings::dma_alloc_attrs(dev, SIZE, &mut bus, bindings::GFP_KERNEL, 0) };
+        if cpu.is_null() {
+            return Err(ENOMEM);
+        }
+        Ok(Self { cpu, bus })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Pending {
+    Read { slot: usize, bytes: usize },
+    Write { slot: usize },
 }
 
 impl Buffer {
@@ -137,15 +159,16 @@ impl Buffer {
             unsafe { bindings::__dma_sync_single_for_device(self.dev, bus, bytes, DMA_FROM_DEVICE) };
         }
         self.start_transfer(bus, bytes as u32, command);
-        self.pending = Some(PendingRead { slot, bytes });
+        self.pending = Some(Pending::Read { slot, bytes });
     }
 
     fn finish_read(&mut self, slot: usize, next: Option<(usize, u32)>) -> Result {
-        let pending = self.pending.as_ref().ok_or(EINVAL)?;
-        if pending.slot != slot {
+        let Some(Pending::Read { slot: current, bytes }) = self.pending else {
+            return Err(EINVAL);
+        };
+        if current != slot {
             return Err(EINVAL);
         }
-        let bytes = pending.bytes;
         let bus = self.cached[slot].as_ref().ok_or(EIO)?.bus;
         let next = if let Some((bytes, command)) = next {
             let bus = self.cached_buffer(slot ^ 1)?.bus;
@@ -185,6 +208,44 @@ impl Buffer {
         // SAFETY: The synchronized region is initialized and kept alive by the session.
         let data = unsafe { core::slice::from_raw_parts(cpu, bytes) };
         UserSlice::new(destination, bytes).writer().write_slice(data)
+    }
+
+    fn write_bus(&self, slot: usize) -> Result<bindings::dma_addr_t> {
+        if !self.coherent {
+            return Err(Error::from_errno(-(bindings::EOPNOTSUPP as i32)));
+        }
+        match slot {
+            0 => Ok(self.staging.bus),
+            1 => Ok(self.second_staging.as_ref().ok_or(EINVAL)?.bus),
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn submit_write(&mut self, slot: usize, bytes: u32) -> Result {
+        self.check_idle()?;
+        let bus = self.write_bus(slot)?;
+        self.start_transfer(bus, bytes, 3);
+        self.pending = Some(Pending::Write { slot });
+        Ok(())
+    }
+
+    fn finish_write(&mut self, slot: usize, next_bytes: Option<u32>) -> Result {
+        if !matches!(self.pending, Some(Pending::Write { slot: current }) if current == slot) {
+            return Err(EINVAL);
+        }
+        // Validate the next slot before completing the current transfer.
+        let next = next_bytes
+            .map(|bytes| self.write_bus(slot ^ 1).map(|bus| (bus, bytes)))
+            .transpose()?;
+        let result = self.wait_transfer();
+        self.pending = None;
+        result?;
+        if let Some((bus, bytes)) = next {
+            self.check_link_ready()?;
+            self.start_transfer(bus, bytes, 3);
+            self.pending = Some(Pending::Write { slot: slot ^ 1 });
+        }
+        Ok(())
     }
 
     fn check_dma_idle(&self) -> Result {
@@ -264,8 +325,10 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        if let Some(slot) = self.pending.as_ref().map(|read| read.slot) {
-            let _ = self.finish_read(slot, None);
+        match self.pending {
+            Some(Pending::Read { slot, .. }) => { let _ = self.finish_read(slot, None); }
+            Some(Pending::Write { slot }) => { let _ = self.finish_write(slot, None); }
+            None => (),
         }
         if self.stalled {
             // Keep the allocation pinned if hardware may still reference it.
@@ -278,7 +341,10 @@ impl Drop for Buffer {
             for cached in self.cached.iter_mut().filter_map(Option::take) {
                 bindings::dma_free_pages(self.dev, SIZE, cached.page, cached.bus, DMA_FROM_DEVICE);
             }
-            bindings::dma_free_attrs(self.dev, SIZE, self.cpu, self.bus, 0);
+            if let Some(staging) = self.second_staging.take() {
+                bindings::dma_free_attrs(self.dev, SIZE, staging.cpu, staging.bus, 0);
+            }
+            bindings::dma_free_attrs(self.dev, SIZE, self.staging.cpu, self.staging.bus, 0);
             bindings::iounmap(self.reset.addr() as *mut c_void);
             bindings::iounmap(self.registers.addr() as *mut c_void);
         }
@@ -326,8 +392,8 @@ impl MiscDevice for Session {
             vma.set_dontexpand();
             vma.set_dontcopy();
             match offset {
-                0 => to_result(bindings::dma_mmap_attrs(buffer.dev, raw, buffer.cpu,
-                                                        buffer.bus, SIZE, 0)),
+                0 => to_result(bindings::dma_mmap_attrs(buffer.dev, raw, buffer.staging.cpu,
+                                                        buffer.staging.bus, SIZE, 0)),
                 offset if offset == SIZE / kernel::page::PAGE_SIZE
                     || offset == 2 * SIZE / kernel::page::PAGE_SIZE => {
                     let slot = offset / (SIZE / kernel::page::PAGE_SIZE) - 1;
@@ -343,6 +409,21 @@ impl MiscDevice for Session {
                     (*raw).vm_pgoff = 0;
                     to_result(bindings::dma_mmap_pages(dev, raw, SIZE, page))
                 }
+                offset if offset == 3 * SIZE / kernel::page::PAGE_SIZE => {
+                    if !buffer.coherent {
+                        return Err(Error::from_errno(-(bindings::EOPNOTSUPP as i32)));
+                    }
+                    if vma.flags() & bindings::VM_SHARED as usize == 0 {
+                        return Err(EINVAL);
+                    }
+                    let dev = buffer.dev;
+                    if buffer.second_staging.is_none() {
+                        buffer.second_staging = Some(Staging::allocate(dev)?);
+                    }
+                    let staging = buffer.second_staging.as_ref().ok_or(ENOMEM)?;
+                    (*raw).vm_pgoff = 0;
+                    to_result(bindings::dma_mmap_attrs(dev, raw, staging.cpu, staging.bus, SIZE, 0))
+                }
                 _ => Err(EINVAL),
             }
         }
@@ -354,7 +435,7 @@ impl MiscDevice for Session {
             let bytes = UserSlice::new(arg, 4).reader().read::<u32>()?;
             validate_size(bytes)?;
             let mut buffer = me.buffer.lock();
-            let bus = buffer.bus;
+            let bus = buffer.staging.bus;
             buffer.transfer(bus, bytes, if cmd == TO_EPIPHANY { 3 } else { 1 })?;
             return Ok(0);
         }
@@ -365,6 +446,25 @@ impl MiscDevice for Session {
         }
         if cmd == CACHEABLE_STAGING {
             return Ok(me.buffer.lock().coherent as isize);
+        }
+        if cmd == SUBMIT_WRITE || cmd == WAIT_WRITE || cmd == ADVANCE_WRITE {
+            let mut request = UserSlice::new(arg, if cmd == WAIT_WRITE { 4 } else { 8 }).reader();
+            let slot = request.read::<u32>()? as usize;
+            if slot >= 2 {
+                return Err(EINVAL);
+            }
+            if cmd == WAIT_WRITE {
+                me.buffer.lock().finish_write(slot, None)?;
+            } else {
+                let bytes = request.read::<u32>()?;
+                validate_size(bytes)?;
+                if cmd == ADVANCE_WRITE {
+                    me.buffer.lock().finish_write(slot, Some(bytes))?;
+                } else {
+                    me.buffer.lock().submit_write(slot, bytes)?;
+                }
+            }
+            return Ok(0);
         }
         if cmd == READ_CACHED {
             let mut request = UserSlice::new(arg, 8).reader();
@@ -456,15 +556,17 @@ fn allocate(misc: &MiscDeviceRegistration<Session>) -> Result<Buffer> {
             bindings::iounmap(mmio);
             return Err(ENOMEM);
         }
-        let mut bus = 0;
-        let cpu = bindings::dma_alloc_attrs(dev, SIZE, &mut bus, bindings::GFP_KERNEL, 0);
-        if cpu.is_null() {
-            bindings::iounmap(reset);
-            bindings::iounmap(mmio);
-            return Err(ENOMEM);
-        }
+        let staging = match Staging::allocate(dev) {
+            Ok(staging) => staging,
+            Err(error) => {
+                bindings::iounmap(reset);
+                bindings::iounmap(mmio);
+                return Err(error);
+            }
+        };
         Ok(Buffer {
-            dev, cpu, bus,
+            dev, staging,
+            second_staging: None,
             registers,
             reset: IoRaw::new(reset as usize, 4).expect("constant MMIO size"),
             coherent,

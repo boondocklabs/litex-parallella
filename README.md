@@ -57,6 +57,8 @@ Keep core `0x808` and its DMA channels idle during benchmarks.
 | `coherent`, `copy`, `mapped` | HP0 or ACP DMA | Read and write throughput with each Linux buffer mode |
 | `single`, `double` | HP0 or ACP DMA | Single- and double-buffered read throughput |
 | `push` | HP0 or ACP DMA with push support | Double-buffered read throughput using Epiphany DMA0 |
+| `write-single` | HP0 or ACP DMA | Sustained writes including staging-buffer fill |
+| `write-double` | ACP DMA | Sustained writes with CPU fill and DMA overlapped |
 
 Benchmarks print CSV to stdout and report SRAM restoration on stderr.
 The CLI uses NEON for cached DMA payload verification when supported by the
@@ -79,6 +81,23 @@ Finish the last slot with `_IOW('E', 6, uint32_t)`.
 Stop accessing the next slot before calling the ioctl. A failed call never
 starts the next transfer. Invalid requests leave the pending slot available
 to finish with the usual wait ioctl.
+
+### Double-buffered writes
+
+Map two writable 16 KiB shared staging buffers at offsets `0` and `0xc000`.
+Submit a write with `_IOW('E', 11, uint32_t[2])` and
+`{slot, byte_count}`. After filling the opposite slot, call
+`_IOW('E', 13, uint32_t[2])` with `{current_slot, next_byte_count}` to
+wait for the current DMA and submit the opposite slot. Finish the last
+write with `_IOW('E', 12, uint32_t)` and the pending slot number.
+Keep the CPU off a submitted slot until completion returns it.
+Write completion means DMA has read the whole slot and queued the last
+eLink packet.
+
+Run `parallella bench write-single` and `parallella bench write-double`
+to compare one-buffer and two-buffer writes. Both time buffer fill and
+transfer, including a readback of the final word to drain the eLink tail.
+They verify the last full block of each round and restore the original SRAM.
 
 ### Run a multicore ELF
 

@@ -25,6 +25,8 @@ pub enum Mode {
     Single,
     Double,
     Push,
+    WriteSingle,
+    WriteDouble,
 }
 
 fn pattern(i: usize, pass: u32) -> u32 {
@@ -65,6 +67,19 @@ fn vector_fill(fd: Option<&File>) -> Result<Option<VectorFill>> {
     #[cfg(not(target_arch = "arm"))]
     let _ = fd;
     Ok(None)
+}
+
+fn fill_stage(stage: &mut Mapping, words: usize, seed: u32, fill: Option<VectorFill>) {
+    if let Some(fill) = fill {
+        // The driver reports a cacheable mapping. The caller owns this slot
+        // until submitting it to DMA.
+        fill(unsafe { stage.staging_words(words) }, pattern(0, seed));
+    } else {
+        for i in 0..words {
+            stage.write(i, pattern(i, seed));
+        }
+    }
+    barrier();
 }
 
 #[inline(never)]
@@ -155,15 +170,7 @@ fn round_trip(
             for pass in 0..passes {
                 let seed = round.wrapping_add(pass as u32);
                 let start = Instant::now();
-                if let Some(fill) = fill {
-                    // The driver's staging slot stays CPU-owned until the write ioctl.
-                    fill(unsafe { stage.staging_words(words) }, pattern(0, seed));
-                } else {
-                    for i in 0..words {
-                        stage.write(i, pattern(i, seed));
-                    }
-                }
-                barrier();
+                fill_stage(stage, words, seed, fill);
                 let dma_start = Instant::now();
                 transfer(board, fd, bytes, true)?;
                 let end = Instant::now();
@@ -329,6 +336,60 @@ fn pipeline(
     measured.and(drain)
 }
 
+fn write_benchmark(
+    fd: &File,
+    stage: &mut Mapping,
+    sram: &Mapping,
+    double: bool,
+    rounds: u32,
+) -> Result {
+    let mut second = if double {
+        Some(Mapping::new(fd, (3 * BLOCK) as u32, BLOCK, true)?)
+    } else {
+        None
+    };
+    let fill = vector_fill(Some(fd))?;
+    let mut pending = None;
+    let measured = (|| -> Result {
+        println!("bytes,round,host_write_MBps");
+        for bytes in SIZES {
+            let words = bytes / 4;
+            let passes = BYTES_PER_ROUND / bytes;
+            for round in 0..rounds {
+                let start = Instant::now();
+                if let Some(second) = &mut second {
+                    fill_stage(stage, words, round, fill);
+                    request(fd, 11, &[0, bytes as u32])?;
+                    pending = Some(0u32);
+                    for pass in 1..passes {
+                        let slot = (pass & 1) as u32;
+                        let buffer = if slot == 0 { &mut *stage } else { &mut *second };
+                        fill_stage(buffer, words, round.wrapping_add(pass as u32), fill);
+                        request(fd, 13, &[slot ^ 1, bytes as u32])?;
+                        pending = Some(slot);
+                    }
+                    request(fd, 12, &((passes - 1) as u32 & 1))?;
+                    pending = None;
+                } else {
+                    for pass in 0..passes {
+                        fill_stage(stage, words, round.wrapping_add(pass as u32), fill);
+                        request(fd, 1, &(bytes as u32))?;
+                    }
+                }
+                let final_seed = round.wrapping_add(passes as u32 - 1);
+                // A read of the last word accounts for the queued eLink tail.
+                let last = sram.read(words - 1);
+                let elapsed = start.elapsed();
+                verify(words, |i| if i == words - 1 { last } else { sram.read(i) }, final_seed)?;
+                println!("{bytes},{},{:.3}", round + 1, rate(elapsed));
+            }
+        }
+        Ok(())
+    })();
+    let drain = pending.map_or(Ok(()), |slot| request(fd, 12, &slot));
+    measured.and(drain)
+}
+
 pub fn run(board: &Board, mode: Mode, rounds: u32) -> Result {
     if mode == Mode::Push
         && board.csr.read(crate::program::DDR_SIGNATURE) == crate::program::DDR_MAGIC
@@ -361,6 +422,8 @@ pub fn run(board: &Board, mode: Mode, rounds: u32) -> Result {
             &core,
             rounds,
         )
+    } else if matches!(mode, Mode::WriteSingle | Mode::WriteDouble) {
+        write_benchmark(fd.as_ref().unwrap(), &mut stage, &sram, mode == Mode::WriteDouble, rounds)
     } else {
         round_trip(board, mode, fd.as_ref(), &mut stage, &sram, rounds)
     };
