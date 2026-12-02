@@ -20,7 +20,7 @@ Copy `target/armv7-unknown-linux-gnueabihf/release/parallella` to the board.
 
 ## Build the driver
 
-For the HP0 benchmarks, build against the build tree for the running
+For HP0 and ACP benchmarks, build against the build tree for the running
 Rust-enabled kernel with the same architecture and toolchain. On the board:
 
 ```sh
@@ -28,7 +28,10 @@ make -C "/lib/modules/$(uname -r)/build" M="$PWD/elink-driver" modules
 sudo insmod elink-driver/parallella_elink_hp.ko
 ```
 
-Load the HP0 bitstream before inserting the module. The module is also required for reset control and program launch. Close the device and
+Load an HP0 or ACP bitstream before inserting the module. The ACP bitstream
+advertises its coherent port at CSR offset `0x54`. The driver then uses
+coherent DMA and omits explicit cache synchronization. The module is also
+required for reset control and program launch. Close the device and
 remove the module before reprogramming the FPGA.
 
 ## Run on the board
@@ -45,15 +48,15 @@ sudo ./parallella run program.elf --core 0x808
 ```
 
 `control enable` and `control disable` release and assert chip-wide reset.
-Reset and program launch use the HP0 driver. The SRAM test needs eLink gateware.
+Reset and program launch use the DMA driver. The SRAM test needs eLink gateware.
 Keep core `0x808` and its DMA channels idle during benchmarks.
 
 | Benchmark mode | Required gateware | Measurement |
 | --- | --- | --- |
 | `staging` | Staging RAM DMA | Read and write throughput |
-| `coherent`, `copy`, `mapped` | HP0 DMA | Read and write throughput with each Linux buffer mode |
-| `single`, `double` | HP0 DMA | Single- and double-buffered read throughput |
-| `push` | HP0 DMA with push support | Double-buffered read throughput using Epiphany DMA0 |
+| `coherent`, `copy`, `mapped` | HP0 or ACP DMA | Read and write throughput with each Linux buffer mode |
+| `single`, `double` | HP0 or ACP DMA | Single- and double-buffered read throughput |
+| `push` | HP0 or ACP DMA with push support | Double-buffered read throughput using Epiphany DMA0 |
 
 Benchmarks print CSV to stdout and report SRAM restoration on stderr.
 The CLI uses NEON for cached DMA payload verification when supported by the
@@ -68,7 +71,8 @@ args)` with `{current_slot, next_bytes, push}`. Use slot 0 or 1, set
 `push` to 0 for an eLink read or 1 to arm an Epiphany DMA push, and start
 the Epiphany DMA after the ioctl returns in push mode. The next transfer uses
 the opposite slot. The driver waits for the current DMA, starts the next
-transfer, and synchronizes the completed slot for CPU access before returning.
+transfer, and returns the completed slot to the CPU. HP0 synchronizes the
+completed slot before returning.
 Finish the last slot with `_IOW('E', 6, uint32_t)`.
 
 Stop accessing the next slot before calling the ioctl. A failed call never

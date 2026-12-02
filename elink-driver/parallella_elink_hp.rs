@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-//! Coherent DDR buffer and synchronous transfers for the Parallella eLink HP DMA.
+//! DDR DMA between Linux and Epiphany SRAM through HP0 or the coherent ACP.
 
 use core::{ffi::c_void, hint::spin_loop, pin::Pin, ptr, sync::atomic::{AtomicBool, Ordering}};
 use kernel::{
@@ -28,6 +28,9 @@ const SUBMIT_PUSH: u32 = _IOW::<[u32; 2]>(b'E' as u32, 7);
 const WAIT_READ: u32 = _IOW::<u32>(b'E' as u32, 6);
 const SET_CHIP_ENABLE: u32 = _IOW::<u32>(b'E' as u32, 8);
 const ADVANCE_READ: u32 = _IOW::<[u32; 3]>(b'E' as u32, 9);
+const REGISTERS_SIZE: usize = 0x58;
+const DMA_COHERENT: usize = 0x54;
+const ACP_SIGNATURE: u32 = 0x41435031;
 const ELINK_STATUS: usize = 8;
 const CHIP_OUT_OF_RESET: u32 = 2;
 const LINK_READY: u32 = 3;
@@ -65,10 +68,11 @@ struct Buffer {
     dev: *mut bindings::device,
     cpu: *mut c_void,
     bus: bindings::dma_addr_t,
-    registers: IoRaw<32>,
+    registers: IoRaw<REGISTERS_SIZE>,
     reset: IoRaw<4>,
     cached: [Option<CachedRead>; 2],
     pending: Option<PendingRead>,
+    coherent: bool,
     stalled: bool,
 }
 
@@ -77,7 +81,7 @@ struct Buffer {
 unsafe impl Send for Buffer {}
 
 impl Buffer {
-    fn io(&self) -> &Io<32> {
+    fn io(&self) -> &Io<REGISTERS_SIZE> {
         // SAFETY: The owning Buffer holds the ioremap mapping until drop.
         unsafe { Io::from_raw(&self.registers) }
     }
@@ -126,9 +130,11 @@ impl Buffer {
     }
 
     fn start_read(&mut self, slot: usize, bus: bindings::dma_addr_t, bytes: usize, command: u32) {
-        // SAFETY: The session serializes hardware access. Userspace must
-        // relinquish this read-only slot until completion.
-        unsafe { bindings::__dma_sync_single_for_device(self.dev, bus, bytes, DMA_FROM_DEVICE) };
+        if !self.coherent {
+            // SAFETY: The session serializes hardware access. Userspace must
+            // relinquish this read-only slot until completion.
+            unsafe { bindings::__dma_sync_single_for_device(self.dev, bus, bytes, DMA_FROM_DEVICE) };
+        }
         self.start_transfer(bus, bytes as u32, command);
         self.pending = Some(PendingRead { slot, bytes });
     }
@@ -160,8 +166,10 @@ impl Buffer {
             }
             Ok(())
         });
-        // SAFETY: HP0 has finished with this allocation, including on a DMA error.
-        unsafe { bindings::__dma_sync_single_for_cpu(self.dev, bus, bytes, DMA_FROM_DEVICE) };
+        if !self.coherent {
+            // SAFETY: DMA has finished with this allocation, including on an error.
+            unsafe { bindings::__dma_sync_single_for_cpu(self.dev, bus, bytes, DMA_FROM_DEVICE) };
+        }
         result
     }
 
@@ -425,33 +433,40 @@ fn allocate(misc: &MiscDeviceRegistration<Session>) -> Result<Buffer> {
         }
         to_result(bindings::dma_set_mask(dev, u32::MAX as u64))?;
         to_result(bindings::dma_set_coherent_mask(dev, u32::MAX as u64))?;
-        let mut bus = 0;
-        let cpu = bindings::dma_alloc_attrs(dev, SIZE, &mut bus, bindings::GFP_KERNEL, 0);
-        if cpu.is_null() {
-            return Err(ENOMEM);
-        }
-        let mmio = bindings::ioremap(0x40000000, 32);
+        let mmio = bindings::ioremap(0x40000000, REGISTERS_SIZE);
         if mmio.is_null() {
-            bindings::dma_free_attrs(dev, SIZE, cpu, bus, 0);
             return Err(ENOMEM);
         }
+        let registers = IoRaw::new(mmio as usize, REGISTERS_SIZE).expect("constant MMIO size");
+        let io = Io::from_raw(&registers);
+        if io.read32(0) != 0x4c545850 {
+            bindings::iounmap(mmio);
+            return Err(ENODEV);
+        }
+        let coherent = io.read32(DMA_COHERENT) == ACP_SIGNATURE;
+        // The fabric identifies the DMA port. Set the DMA device's mapping
+        // attributes before allocating any buffers used through that port.
+        bindings::device::set_dma_coherent_raw(dev, coherent);
         let reset = bindings::ioremap(OH_RESET_ADDRESS as _, 4);
         if reset.is_null() {
             bindings::iounmap(mmio);
-            bindings::dma_free_attrs(dev, SIZE, cpu, bus, 0);
             return Err(ENOMEM);
         }
-        let buffer = Buffer {
+        let mut bus = 0;
+        let cpu = bindings::dma_alloc_attrs(dev, SIZE, &mut bus, bindings::GFP_KERNEL, 0);
+        if cpu.is_null() {
+            bindings::iounmap(reset);
+            bindings::iounmap(mmio);
+            return Err(ENOMEM);
+        }
+        Ok(Buffer {
             dev, cpu, bus,
-            registers: IoRaw::new(mmio as usize, 32).expect("constant MMIO size"),
+            registers,
             reset: IoRaw::new(reset as usize, 4).expect("constant MMIO size"),
+            coherent,
             stalled: false,
             cached: [None, None],
             pending: None,
-        };
-        if buffer.io().read32(0) != 0x4c545850 {
-            return Err(ENODEV);
-        }
-        Ok(buffer)
+        })
     }
 }
