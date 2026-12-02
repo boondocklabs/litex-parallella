@@ -37,6 +37,12 @@ domain used by the validated Parallella boot chain.
 
 ## Linux and the Rust module
 
+For a bootable Debian 13 SD image, select the Parallella Zynq-7010 or
+Zynq-7020 profile. [fpga-linux SD image instructions](https://github.com/boondocklabs/fpga-linux/blob/main/image-builder/README.md#adapteva-parallella)
+
+For a kernel-only build, use the matching `parallella-z7010` or
+`parallella-z7020` profile. [fpga-linux kernel build instructions](https://github.com/boondocklabs/fpga-linux#kernel-packages-and-apt-repository)
+
 Use a running ARMv7 kernel with `CONFIG_RUST=y` and a complete, matching
 kernel build tree. Kernel release strings alone cannot establish Rust
 module compatibility. Keep the build tree, generated Rust metadata,

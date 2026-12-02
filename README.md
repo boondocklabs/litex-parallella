@@ -11,6 +11,9 @@ Linux 6.18.62 with Rust enabled, and native eLink at 400 MHz TX / 300 MHz RX. Se
 [board setup guide](docs/setup.md) for the matching gateware revision,
 Linux configuration, and bitstream loading. [LiteX Boards gateware](https://github.com/boondocklabs/litex-boards/tree/parallella)
 
+Build Debian 13 SD images or Rust-enabled kernels for both Parallella
+variants with [fpga-linux](https://github.com/boondocklabs/fpga-linux).
+
 ## Build the CLI
 
 On Linux, use `cargo build --release --locked`. To cross-build for the board
