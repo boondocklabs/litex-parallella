@@ -56,6 +56,24 @@ Keep core `0x808` and its DMA channels idle during benchmarks.
 | `push` | HP0 DMA with push support | Double-buffered read throughput using Epiphany DMA0 |
 
 Benchmarks print CSV to stdout and report SRAM restoration on stderr.
+The CLI uses NEON for cached DMA payload verification when supported by the
+CPU. Double-buffered benchmarks use the batched read ioctl when the driver
+supports it and fall back to separate completion and submission with older
+modules.
+
+### Advance a double-buffered DMA read
+
+After submitting the first read, call `ioctl(fd, _IOW('E', 9, uint32_t[3]),
+args)` with `{current_slot, next_bytes, push}`. Use slot 0 or 1, set
+`push` to 0 for an eLink read or 1 to arm an Epiphany DMA push, and start
+the Epiphany DMA after the ioctl returns in push mode. The next transfer uses
+the opposite slot. The driver waits for the current DMA, starts the next
+transfer, and synchronizes the completed slot for CPU access before returning.
+Finish the last slot with `_IOW('E', 6, uint32_t)`.
+
+Stop accessing the next slot before calling the ioctl. A failed call never
+starts the next transfer. Invalid requests leave the pending slot available
+to finish with the usual wait ioctl.
 
 ### Run a multicore ELF
 

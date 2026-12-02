@@ -45,6 +45,14 @@ impl Mapping {
         unsafe { self.ptr.as_ptr().add(word).read_volatile() }
     }
 
+    /// # Safety
+    /// The mapping must be a completed, CPU-owned cached DMA buffer. The
+    /// driver must not reuse this slot while the returned slice is borrowed.
+    pub unsafe fn completed_words(&self, words: usize) -> &[u32] {
+        assert!(!self.writable && words <= self.len / 4);
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), words) }
+    }
+
     pub fn write(&self, word: usize, value: u32) {
         assert!(self.writable && word < self.len / 4);
         unsafe { self.ptr.as_ptr().add(word).write_volatile(value) }
@@ -88,12 +96,24 @@ pub fn driver() -> Result<File> {
         .open("/dev/parallella-elink-hp")?)
 }
 
-pub fn request<T>(fd: &File, nr: u32, payload: &T) -> Result {
+fn ioctl<T>(fd: &File, nr: u32, payload: &T) -> io::Result<()> {
     let cmd = (1 << 30) | ((size_of::<T>() as u32) << 16) | (u32::from(b'E') << 8) | nr;
     if unsafe { libc::ioctl(fd.as_raw_fd(), cmd as _, std::ptr::from_ref(payload)) } < 0 {
-        return Err(format!("eLink ioctl {nr}: {}", io::Error::last_os_error()).into());
+        return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+pub fn request<T>(fd: &File, nr: u32, payload: &T) -> Result {
+    ioctl(fd, nr, payload).map_err(|err| format!("eLink ioctl {nr}: {err}").into())
+}
+
+pub fn advance_read(fd: &File, slot: usize, bytes: usize, push: bool) -> Result<bool> {
+    match ioctl(fd, 9, &[slot as u32, bytes as u32, u32::from(push)]) {
+        Ok(()) => Ok(true),
+        Err(err) if err.raw_os_error() == Some(libc::ENOTTY) => Ok(false),
+        Err(err) => Err(format!("eLink ioctl 9: {err}").into()),
+    }
 }
 
 pub struct Board {

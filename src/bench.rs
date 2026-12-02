@@ -1,5 +1,5 @@
 use crate::{
-    board::{barrier, driver, request, Board, Mapping, BLOCK, DEFAULT_CORE},
+    board::{advance_read, barrier, driver, request, Board, Mapping, BLOCK, DEFAULT_CORE},
     Result,
 };
 use clap::ValueEnum;
@@ -7,6 +7,9 @@ use std::{
     fs::File,
     time::{Duration, Instant},
 };
+
+#[cfg(target_arch = "arm")]
+mod neon;
 
 const BYTES_PER_ROUND: usize = 1_048_576;
 const SIZES: [usize; 3] = [256, 4096, 16384];
@@ -37,6 +40,26 @@ fn verify(words: usize, read: impl Fn(usize) -> u32, pass: u32) -> Result {
         }
     }
     Ok(())
+}
+
+type VectorVerifier = fn(&[u32], u32) -> bool;
+
+fn vector_verifier() -> Option<VectorVerifier> {
+    #[cfg(target_arch = "arm")]
+    if neon::available() {
+        return Some(neon::matches);
+    }
+    None
+}
+
+#[inline(never)]
+fn verify_cached(view: &Mapping, words: usize, pass: u32, vector: Option<VectorVerifier>) -> Result {
+    // Both callers hold CPU ownership of this slot until verification returns.
+    let data = unsafe { view.completed_words(words) };
+    if vector.is_some_and(|matches| matches(data, pattern(0, pass))) {
+        return Ok(());
+    }
+    verify(words, |i| data[i], pass)
 }
 
 fn restore(map: &Mapping, original: &[u32]) -> Result {
@@ -92,6 +115,7 @@ fn round_trip(
     } else {
         None
     };
+    let vector = vector_verifier();
     let mut copy = vec![0u32; BLOCK / 4];
     let copy_address = if mode == Mode::Copy {
         u32::try_from(copy.as_mut_ptr() as usize)
@@ -138,15 +162,15 @@ fn round_trip(
                     _ => transfer(board, fd, bytes, false)?,
                 }
                 let end = Instant::now();
-                verify(
-                    words,
-                    |i| match mode {
-                        Mode::Copy => copy[i],
-                        Mode::Mapped => view.as_ref().unwrap().read(i),
-                        _ => stage.read(i),
-                    },
-                    seed,
-                )?;
+                if let Some(view) = &view {
+                    verify_cached(view, words, seed, vector)?;
+                } else {
+                    verify(
+                        words,
+                        |i| if mode == Mode::Copy { copy[i] } else { stage.read(i) },
+                        seed,
+                    )?;
+                }
                 let verified = Instant::now();
                 dma_read += end - start;
                 host_read += verified - start;
@@ -199,12 +223,17 @@ fn pipeline(
         .flat_map(|map| (0..6).map(|i| map.read(i)))
         .collect();
     let mut pending = None;
-    let submit = |slot: usize, bytes: usize| -> Result {
-        request(fd, if push { 7 } else { 5 }, &[slot as u32, bytes as u32])?;
+    let mut batched = true;
+    let vector = vector_verifier();
+    let kick_push = || {
         if push {
             core.write(0x500 / 4, (0x1000 << 16) | 8);
             barrier();
         }
+    };
+    let submit = |slot: usize, bytes: usize| -> Result {
+        request(fd, if push { 7 } else { 5 }, &[slot as u32, bytes as u32])?;
+        kick_push();
         Ok(())
     };
     let measured = (|| -> Result {
@@ -244,14 +273,24 @@ fn pipeline(
                     let slot = if double { pass % 2 } else { 0 };
                     if pending.is_none() {
                         submit(slot, bytes)?;
+                        pending = Some(slot);
                     }
-                    pending = None;
-                    request(fd, 6, &(slot as u32))?;
-                    if double && pass + 1 < passes {
-                        submit(slot ^ 1, bytes)?;
+                    let more = double && pass + 1 < passes;
+                    if more && batched {
+                        batched = advance_read(fd, slot, bytes, push)?;
+                    }
+                    if more && batched {
                         pending = Some(slot ^ 1);
+                        kick_push();
+                    } else {
+                        request(fd, 6, &(slot as u32))?;
+                        pending = None;
+                        if more {
+                            submit(slot ^ 1, bytes)?;
+                            pending = Some(slot ^ 1);
+                        }
                     }
-                    verify(words, |i| views[slot].read(i), seed)?;
+                    verify_cached(&views[slot], words, seed, vector)?;
                 }
                 println!("{bytes},{},{:.3}", round + 1, rate(start.elapsed()));
             }

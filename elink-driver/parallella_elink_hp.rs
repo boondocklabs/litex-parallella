@@ -27,6 +27,7 @@ const SUBMIT_READ: u32 = _IOW::<[u32; 2]>(b'E' as u32, 5);
 const SUBMIT_PUSH: u32 = _IOW::<[u32; 2]>(b'E' as u32, 7);
 const WAIT_READ: u32 = _IOW::<u32>(b'E' as u32, 6);
 const SET_CHIP_ENABLE: u32 = _IOW::<u32>(b'E' as u32, 8);
+const ADVANCE_READ: u32 = _IOW::<[u32; 3]>(b'E' as u32, 9);
 const ELINK_STATUS: usize = 8;
 const CHIP_OUT_OF_RESET: u32 = 2;
 const LINK_READY: u32 = 3;
@@ -120,33 +121,53 @@ impl Buffer {
     fn submit_read(&mut self, slot: usize, bytes: usize, command: u32) -> Result {
         self.check_idle()?;
         let bus = self.cached_buffer(slot)?.bus;
+        self.start_read(slot, bus, bytes, command);
+        Ok(())
+    }
+
+    fn start_read(&mut self, slot: usize, bus: bindings::dma_addr_t, bytes: usize, command: u32) {
         // SAFETY: The session serializes hardware access. Userspace must
         // relinquish this read-only slot until completion.
         unsafe { bindings::__dma_sync_single_for_device(self.dev, bus, bytes, DMA_FROM_DEVICE) };
         self.start_transfer(bus, bytes as u32, command);
         self.pending = Some(PendingRead { slot, bytes });
-        Ok(())
     }
 
-    fn finish_read(&mut self, slot: usize) -> Result {
+    fn finish_read(&mut self, slot: usize, next: Option<(usize, u32)>) -> Result {
         let pending = self.pending.as_ref().ok_or(EINVAL)?;
         if pending.slot != slot {
             return Err(EINVAL);
         }
         let bytes = pending.bytes;
         let bus = self.cached[slot].as_ref().ok_or(EIO)?.bus;
+        let next = if let Some((bytes, command)) = next {
+            let bus = self.cached_buffer(slot ^ 1)?.bus;
+            Some((bus, bytes, command))
+        } else {
+            None
+        };
         let result = self.wait_transfer();
-        if !self.stalled {
-            // SAFETY: HP0 is finished. Invalidate the slot before releasing it to the CPU.
-            unsafe { bindings::__dma_sync_single_for_cpu(self.dev, bus, bytes, DMA_FROM_DEVICE) };
-        }
         self.pending = None;
+        if self.stalled {
+            return result;
+        }
+        let result = result.and_then(|()| {
+            if let Some((bus, bytes, command)) = next {
+                self.check_link_ready()?;
+                // The completed slot and the next DMA slot occupy separate pages.
+                // Start DMA before synchronizing the completed slot for the CPU.
+                self.start_read(slot ^ 1, bus, bytes, command);
+            }
+            Ok(())
+        });
+        // SAFETY: HP0 has finished with this allocation, including on a DMA error.
+        unsafe { bindings::__dma_sync_single_for_cpu(self.dev, bus, bytes, DMA_FROM_DEVICE) };
         result
     }
 
     fn dma_read_cached(&mut self, bytes: usize) -> Result<*const u8> {
         self.submit_read(0, bytes, 1)?;
-        self.finish_read(0)?;
+        self.finish_read(0, None)?;
         Ok(self.cached_buffer(0)?.cpu)
     }
 
@@ -166,6 +187,10 @@ impl Buffer {
 
     fn check_idle(&self) -> Result {
         self.check_dma_idle()?;
+        self.check_link_ready()
+    }
+
+    fn check_link_ready(&self) -> Result {
         if self.io().read32(ELINK_STATUS) & LINK_READY != LINK_READY {
             return Err(EBUSY);
         }
@@ -231,7 +256,7 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         if let Some(slot) = self.pending.as_ref().map(|read| read.slot) {
-            let _ = self.finish_read(slot);
+            let _ = self.finish_read(slot, None);
         }
         if self.stalled {
             // Keep the allocation pinned if hardware may still reference it.
@@ -316,6 +341,14 @@ impl MiscDevice for Session {
 
     fn ioctl(me: Pin<&Self>, _: &File, cmd: u32, arg: usize) -> Result<isize> {
         let arg = UserPtr::from_addr(arg);
+        if cmd == TO_EPIPHANY || cmd == FROM_EPIPHANY {
+            let bytes = UserSlice::new(arg, 4).reader().read::<u32>()?;
+            validate_size(bytes)?;
+            let mut buffer = me.buffer.lock();
+            let bus = buffer.bus;
+            buffer.transfer(bus, bytes, if cmd == TO_EPIPHANY { 3 } else { 1 })?;
+            return Ok(0);
+        }
         if cmd == SET_CHIP_ENABLE {
             let enable = UserSlice::new(arg, 4).reader().read::<u32>()?;
             me.buffer.lock().set_chip_enable(enable)?;
@@ -329,26 +362,40 @@ impl MiscDevice for Session {
             me.buffer.lock().read_cached(bytes as usize, destination)?;
             return Ok(0);
         }
-        if cmd == SUBMIT_READ || cmd == SUBMIT_PUSH || cmd == WAIT_READ {
-            let mut request = UserSlice::new(arg, if cmd == WAIT_READ { 4 } else { 8 }).reader();
+        if cmd == ADVANCE_READ || cmd == SUBMIT_READ || cmd == SUBMIT_PUSH || cmd == WAIT_READ {
+            let size = match cmd {
+                ADVANCE_READ => 12,
+                WAIT_READ => 4,
+                _ => 8,
+            };
+            let mut request = UserSlice::new(arg, size).reader();
             let slot = request.read::<u32>()? as usize;
             if slot >= 2 {
                 return Err(EINVAL);
             }
-            if cmd != WAIT_READ {
-                let bytes = request.read::<u32>()?;
-                validate_size(bytes)?;
-                let command = if cmd == SUBMIT_PUSH {
-                    if bytes % 8 != 0 {
-                        return Err(EINVAL);
-                    }
-                    5
-                } else {
-                    1
-                };
-                me.buffer.lock().submit_read(slot, bytes as usize, command)?;
+            if cmd == WAIT_READ {
+                me.buffer.lock().finish_read(slot, None)?;
+                return Ok(0);
+            }
+            let bytes = request.read::<u32>()?;
+            validate_size(bytes)?;
+            let push = if cmd == ADVANCE_READ {
+                match request.read::<u32>()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(EINVAL),
+                }
             } else {
-                me.buffer.lock().finish_read(slot)?;
+                cmd == SUBMIT_PUSH
+            };
+            if push && bytes % 8 != 0 {
+                return Err(EINVAL);
+            }
+            let command = if push { 5 } else { 1 };
+            if cmd == ADVANCE_READ {
+                me.buffer.lock().finish_read(slot, Some((bytes as usize, command)))?;
+            } else {
+                me.buffer.lock().submit_read(slot, bytes as usize, command)?;
             }
             return Ok(0);
         }
@@ -358,17 +405,7 @@ impl MiscDevice for Session {
             me.buffer.lock().dma_read_cached(bytes as usize)?;
             return Ok(0);
         }
-        let command = match cmd {
-            TO_EPIPHANY => 3,
-            FROM_EPIPHANY => 1,
-            _ => return Err(ENOTTY),
-        };
-        let bytes = UserSlice::new(arg, 4).reader().read::<u32>()?;
-        validate_size(bytes)?;
-        let mut buffer = me.buffer.lock();
-        let bus = buffer.bus;
-        buffer.transfer(bus, bytes, command)?;
-        Ok(0)
+        Err(ENOTTY)
     }
 }
 
