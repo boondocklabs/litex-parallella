@@ -1,0 +1,42 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  cli:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabihf
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install Rust and ARM build tools
+        run: |
+          rustup toolchain install stable --profile minimal --target armv7-unknown-linux-gnueabihf
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
+      - name: Verify the Linux CLI
+        run: |
+          cargo +stable test --locked
+          cargo +stable run --locked -- --help
+          cargo +stable run --locked -- bench --help
+      - name: Test and build for ARMv7
+        run: |
+          cargo +stable test --locked --target armv7-unknown-linux-gnueabihf
+          cargo +stable build --locked --release --target armv7-unknown-linux-gnueabihf
+  gateware:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Test eLink gateware
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install . pytest
+          .venv/bin/python -m pytest -q gateware/tests

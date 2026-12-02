@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
 use crate::{
     board::{barrier, driver, Board, Mapping},
     Result,

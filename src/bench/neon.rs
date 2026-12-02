@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
 use std::arch::global_asm;
 
 // Keep NEON out of the rest of the armhf binary. The verifier works on four

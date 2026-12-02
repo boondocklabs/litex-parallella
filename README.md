@@ -1,9 +1,15 @@
-# LiteX Parallella host tools
+# LiteX Parallella
 
-Linux tools and the Rust kernel module for the Adapteva Parallella LiteX target.
-Build and load matching gateware from the `parallella` branch of the
-`boondocklabs/litex-boards` fork. See `docs/adapteva_parallella.md` in that
-checkout for the Vivado build, bitstream loading, and DMA ABI.
+Native eLink gateware, a Rust CLI, and a Linux kernel module for the
+Adapteva Parallella. The CLI controls Epiphany reset, verifies and
+benchmarks eLink DMA, and loads Epiphany ELF programs across multiple cores.
+
+This repository supplies the eLink PHY, controller, and DMA engines. The
+companion LiteX Boards fork supplies the Parallella pins and SoC
+integration. Hardware validation used a Zynq-7010 with Debian 13 armhf,
+Linux 6.18.62 with Rust enabled, and native eLink at 400 MHz TX / 300 MHz RX. See the
+[board setup guide](docs/setup.md) for the matching gateware revision,
+Linux configuration, and bitstream loading. [LiteX Boards gateware](https://github.com/boondocklabs/litex-boards/tree/parallella)
 
 ## Build the CLI
 
@@ -24,7 +30,7 @@ For HP0 and ACP benchmarks, build against the build tree for the running
 Rust-enabled kernel with the same architecture and toolchain. On the board:
 
 ```sh
-make -C "/lib/modules/$(uname -r)/build" M="$PWD/elink-driver" modules
+make -C "/lib/modules/$(uname -r)/build" LLVM=-19 M="$PWD/elink-driver" modules
 sudo insmod elink-driver/parallella_elink_hp.ko
 ```
 
@@ -63,9 +69,9 @@ Keep core `0x808` and its DMA channels idle during benchmarks.
 Benchmarks print CSV to stdout and report SRAM restoration on stderr.
 The CLI uses NEON for cached DMA payload verification when supported by the
 CPU. It also uses NEON to fill the staging buffer when the driver reports
-a cacheable mapping through `_IO('E', 10)`. Double-buffered benchmarks use the batched read ioctl when the driver
-supports it and fall back to separate completion and submission with older
-modules.
+a cacheable mapping through `_IO('E', 10)`. Double-buffered reads use the
+batched ioctl when the driver supports it and fall back to separate
+completion and submission with older modules.
 
 ### Advance a double-buffered DMA read
 
@@ -114,10 +120,10 @@ Host syscalls and SDK host-side services are outside this loader's scope.
 
 Shared ELF segments at `0x8e000000–0x8fffffff` are loaded once into Zynq DDR
 at `0x3e000000–0x3fffffff`. The loader zero-fills BSS in SRAM and DDR.
-External memory requires gateware built with `--with-elink-hp-dma
---with-elink-ddr` and the Parallella Linux device tree that excludes the top
-32 MiB of DDR from System RAM. The loader checks the running device tree
-and requires the entire mesh to be idle before loading shared DDR. Run
+External memory requires gateware built with `--with-elink-ddr` and either
+the HP0 or ACP DMA option. The Linux device tree must exclude the top 32 MiB
+of DDR from System RAM. The loader checks the running device tree and
+requires the entire mesh to be idle before loading shared DDR. Run
 `parallella control reset` to stop the program and return the eLink route
 to push DMA mode.
 
@@ -133,3 +139,21 @@ The ioctl returns `EBUSY` for a pending or stalled driver DMA transfer and
 `ETIMEDOUT` if the requested hardware state does not arrive within 100 ms.
 A timed-out request may still take effect. Stop Epiphany programs and other
 GP1 users before asserting reset. DMA requires the chip and link to be ready.
+
+## Verification
+
+GitHub Actions checks the Linux CLI, runs the ARMv7 NEON tests under
+QEMU, and simulates the eLink packet and DMA logic. The kernel module
+needs the matching kernel build tree. On hardware,
+`sudo ./parallella control test` verifies SRAM access and restores the
+original contents. Run the benchmarks only on an idle Epiphany.
+
+On the validated Zynq-7010 ACP setup, the 16 KiB sustained-write benchmark
+measured median rates of 521 MB/s with one buffer and 756 MB/s with two.
+Both modes include staging-buffer fill and a final readback. The
+`mapped` benchmark alternates writes and reads and reports its own rates.
+
+## License
+
+The Rust CLI and eLink gateware are [BSD-2-Clause](LICENSE). The Linux
+kernel module and its Kbuild Makefile are [GPL-2.0-only](elink-driver/COPYING).

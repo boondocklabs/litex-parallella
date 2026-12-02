@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "litex-parallella"
+version = "0.1.0"
+description = "Native eLink gateware for the LiteX Parallella target"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "BSD-2-Clause"
+license-files = ["LICENSE"]
+dependencies = ["litex", "migen"]
+
+[tool.setuptools.packages.find]
+where = ["gateware"]
+include = ["litex_parallella"]

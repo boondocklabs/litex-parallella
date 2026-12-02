@@ -1,4 +1,8 @@
 __pycache__/
+*.egg-info/
+/.venv/
+/build/
+/dist/
 *.o
 *.ko
 *.mod

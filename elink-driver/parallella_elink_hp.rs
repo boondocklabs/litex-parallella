@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 //! DDR DMA between Linux and Epiphany SRAM through HP0 or the coherent ACP.
 
 use core::{ffi::c_void, hint::spin_loop, pin::Pin, ptr, sync::atomic::{AtomicBool, Ordering}};

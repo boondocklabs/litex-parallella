@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
 use crate::Result;
 use std::{
     fs::{File, OpenOptions},
