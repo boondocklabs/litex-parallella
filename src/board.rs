@@ -53,6 +53,14 @@ impl Mapping {
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), words) }
     }
 
+    /// # Safety
+    /// This must be a cacheable staging buffer with exclusive CPU ownership.
+    /// No DMA or other alias may access the slice while it is borrowed.
+    pub unsafe fn staging_words(&mut self, words: usize) -> &mut [u32] {
+        assert!(self.writable && words <= self.len / 4);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), words) }
+    }
+
     pub fn write(&self, word: usize, value: u32) {
         assert!(self.writable && word < self.len / 4);
         unsafe { self.ptr.as_ptr().add(word).write_volatile(value) }
@@ -94,6 +102,20 @@ pub fn driver() -> Result<File> {
         .read(true)
         .write(true)
         .open("/dev/parallella-elink-hp")?)
+}
+
+#[cfg(target_arch = "arm")]
+pub fn cacheable_staging(fd: &File) -> Result<bool> {
+    // _IO('E', 10) reports the allocation attributes for this file.
+    let value = unsafe { libc::ioctl(fd.as_raw_fd(), 0x450a, 0) };
+    if value >= 0 {
+        return Ok(value == 1);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENOTTY) {
+        return Ok(false);
+    }
+    Err(format!("eLink ioctl 10: {error}").into())
 }
 
 fn ioctl<T>(fd: &File, nr: u32, payload: &T) -> io::Result<()> {

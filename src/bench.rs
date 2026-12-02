@@ -9,6 +9,8 @@ use std::{
 };
 
 #[cfg(target_arch = "arm")]
+use crate::board::cacheable_staging;
+#[cfg(target_arch = "arm")]
 mod neon;
 
 const BYTES_PER_ROUND: usize = 1_048_576;
@@ -43,6 +45,7 @@ fn verify(words: usize, read: impl Fn(usize) -> u32, pass: u32) -> Result {
 }
 
 type VectorVerifier = fn(&[u32], u32) -> bool;
+type VectorFill = fn(&mut [u32], u32);
 
 fn vector_verifier() -> Option<VectorVerifier> {
     #[cfg(target_arch = "arm")]
@@ -50,6 +53,18 @@ fn vector_verifier() -> Option<VectorVerifier> {
         return Some(neon::matches);
     }
     None
+}
+
+fn vector_fill(fd: Option<&File>) -> Result<Option<VectorFill>> {
+    #[cfg(target_arch = "arm")]
+    if let Some(fd) = fd {
+        if neon::available() && cacheable_staging(fd)? {
+            return Ok(Some(neon::fill));
+        }
+    }
+    #[cfg(not(target_arch = "arm"))]
+    let _ = fd;
+    Ok(None)
 }
 
 #[inline(never)]
@@ -104,7 +119,7 @@ fn round_trip(
     board: &Board,
     mode: Mode,
     fd: Option<&File>,
-    stage: &Mapping,
+    stage: &mut Mapping,
     sram: &Mapping,
     rounds: u32,
 ) -> Result {
@@ -116,6 +131,7 @@ fn round_trip(
         None
     };
     let vector = vector_verifier();
+    let fill = vector_fill(fd)?;
     let mut copy = vec![0u32; BLOCK / 4];
     let copy_address = if mode == Mode::Copy {
         u32::try_from(copy.as_mut_ptr() as usize)
@@ -139,8 +155,13 @@ fn round_trip(
             for pass in 0..passes {
                 let seed = round.wrapping_add(pass as u32);
                 let start = Instant::now();
-                for i in 0..words {
-                    stage.write(i, pattern(i, seed));
+                if let Some(fill) = fill {
+                    // The driver's staging slot stays CPU-owned until the write ioctl.
+                    fill(unsafe { stage.staging_words(words) }, pattern(0, seed));
+                } else {
+                    for i in 0..words {
+                        stage.write(i, pattern(i, seed));
+                    }
                 }
                 barrier();
                 let dma_start = Instant::now();
@@ -324,7 +345,7 @@ pub fn run(board: &Board, mode: Mode, rounds: u32) -> Result {
         return Err("expected idle DMA gateware".into());
     }
     let core = board.idle_core(DEFAULT_CORE)?;
-    let stage = match &fd {
+    let mut stage = match &fd {
         Some(fd) => Mapping::new(fd, 0, BLOCK, true)?,
         None => board.map(0x40004000, BLOCK)?,
     };
@@ -341,7 +362,7 @@ pub fn run(board: &Board, mode: Mode, rounds: u32) -> Result {
             rounds,
         )
     } else {
-        round_trip(board, mode, fd.as_ref(), &stage, &sram, rounds)
+        round_trip(board, mode, fd.as_ref(), &mut stage, &sram, rounds)
     };
     if board.csr.read(6) & 1 != 0 || core.read(0x51c / 4) & 15 != 0 {
         return Err("DMA still active; SRAM was left untouched".into());

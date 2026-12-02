@@ -60,7 +60,8 @@ Keep core `0x808` and its DMA channels idle during benchmarks.
 
 Benchmarks print CSV to stdout and report SRAM restoration on stderr.
 The CLI uses NEON for cached DMA payload verification when supported by the
-CPU. Double-buffered benchmarks use the batched read ioctl when the driver
+CPU. It also uses NEON to fill the staging buffer when the driver reports
+a cacheable mapping through `_IO('E', 10)`. Double-buffered benchmarks use the batched read ioctl when the driver
 supports it and fall back to separate completion and submission with older
 modules.
 

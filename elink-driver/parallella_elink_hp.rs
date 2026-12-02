@@ -7,7 +7,7 @@ use kernel::{
     error::to_result,
     fs::File,
     io::{Io, IoRaw},
-    ioctl::_IOW,
+    ioctl::{_IO, _IOW},
     miscdevice::{MiscDevice, MiscDeviceOptions, MiscDeviceRegistration},
     mm::virt::VmaNew,
     new_mutex,
@@ -28,6 +28,7 @@ const SUBMIT_PUSH: u32 = _IOW::<[u32; 2]>(b'E' as u32, 7);
 const WAIT_READ: u32 = _IOW::<u32>(b'E' as u32, 6);
 const SET_CHIP_ENABLE: u32 = _IOW::<u32>(b'E' as u32, 8);
 const ADVANCE_READ: u32 = _IOW::<[u32; 3]>(b'E' as u32, 9);
+const CACHEABLE_STAGING: u32 = _IO(b'E' as u32, 10);
 const REGISTERS_SIZE: usize = 0x58;
 const DMA_COHERENT: usize = 0x54;
 const ACP_SIGNATURE: u32 = 0x41435031;
@@ -361,6 +362,9 @@ impl MiscDevice for Session {
             let enable = UserSlice::new(arg, 4).reader().read::<u32>()?;
             me.buffer.lock().set_chip_enable(enable)?;
             return Ok(0);
+        }
+        if cmd == CACHEABLE_STAGING {
+            return Ok(me.buffer.lock().coherent as isize);
         }
         if cmd == READ_CACHED {
             let mut request = UserSlice::new(arg, 8).reader();
