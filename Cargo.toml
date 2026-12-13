@@ -4,8 +4,29 @@ version = "0.1.0"
 edition = "2021"
 description = "Linux CLI for the LiteX Adapteva Parallella eLink target"
 license = "BSD-2-Clause"
-include = ["/src", "/docs/setup.md", "/README.md", "/LICENSE"]
+include = [
+    "/src",
+    "/examples/hdmi_text.rs",
+    "/examples/warp.rs",
+    "/docs/setup.md",
+    "/README.md",
+    "/LICENSE",
+]
+
+[features]
+hdmi-text = ["dep:ratatui-core", "dep:ratatui-widgets", "dep:unicode-width"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
 libc = "0.2"
+ratatui-core = { version = "0.1.2", features = ["std", "scrolling-regions"], optional = true }
+ratatui-widgets = { version = "0.3.2", default-features = false, optional = true }
+unicode-width = { version = "0.2", optional = true }
+
+[[example]]
+name = "hdmi_text"
+required-features = ["hdmi-text"]
+
+[[example]]
+name = "warp"
+required-features = ["hdmi-text"]

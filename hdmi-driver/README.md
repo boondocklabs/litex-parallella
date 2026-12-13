@@ -43,3 +43,55 @@ with open('/dev/parallella-hdmi-text', 'r+b', buffering=0) as display:
     cells = b''.join(bytes((char, 0x0e)) for char in b'Hello from Linux!')
     os.pwrite(display.fileno(), cells, 2 * (7 * columns + 20))
 ```
+
+## Ratatui
+
+Run the example on the board once the HDMI text device is ready. The user
+running the example needs read/write access to the device node.
+
+```sh
+cargo run --release --features hdmi-text --example hdmi_text
+```
+
+Warp Field is a fullscreen animated tunnel drawn with Ratatui character cells.
+Run it on the Parallella after loading the HDMI text bitstream and driver.
+
+```sh
+cargo run --locked --release --features hdmi-text --example warp
+```
+
+Press Ctrl+C to exit and release the device. The animation uses vertical-blank
+page flips when the FPGA bitstream and driver support them. With a root-only
+device node, build as your regular user with `cargo build` and run
+`sudo ./target/release/examples/warp`.
+
+Apps can enable the `hdmi-text` Cargo feature and open the device directly.
+
+```rust
+use parallella::hdmi_text::{HdmiTextBackend, DEVICE_PATH};
+use ratatui::{widgets::Paragraph, Terminal};
+
+let mut terminal = Terminal::new(HdmiTextBackend::open(DEVICE_PATH)?)?;
+terminal.draw(|frame| {
+    frame.render_widget(Paragraph::new("Hello from Ratatui"), frame.area());
+})?;
+# Ok::<(), std::io::Error>(())
+```
+
+The backend reads the screen size from the device and presents complete
+frames when page flips are available. With older gateware it writes changed
+cells in contiguous runs. It renders printable ASCII, approximates common borders
+and blocks, and displays other glyphs as `?`. Colors map to the gateware's
+16-color palette. Input is handled separately by the application, for example
+through a TTY over SSH.
+
+## Vertical-blank presentation
+
+With double-buffered text gateware, `_IOR('H', 2, u32)` returns the current
+front page. `_IOW('H', 1, [u64; 2])` accepts two native-endian 64-bit values, the
+userspace address of the packed character cells and their byte count. The
+payload must contain exactly one full screen. The driver uploads it to the
+inactive page and returns after the FPGA switches pages during vertical
+blanking. The Ratatui backend detects and uses this interface automatically.
+Positional reads and writes continue to access the visible page. Older
+gateware returns `ENOTTY` for the two page-flip ioctls.
