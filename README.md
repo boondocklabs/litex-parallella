@@ -43,6 +43,10 @@ coherent DMA and omits explicit cache synchronization. The module is also
 required for reset control and program launch. Close the device and
 remove the module before reprogramming the FPGA.
 
+For Linux access to the FPGA's HDMI character buffer, build the separate
+[Rust HDMI text driver](hdmi-driver/README.md) and use a Parallella bitstream
+built with `--with-hdmi-text`.
+
 ## Run on the board
 
 Load matching LiteX gateware with the Linux FPGA manager before using the CLI.
